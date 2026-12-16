@@ -41,6 +41,8 @@
 	import SettingsDialog from '#lib/components/SettingsDialog.svelte';
 	import ShortcutsDialog from '#lib/components/ShortcutsDialog.svelte';
 	import { calendarNotes, todayKey } from '#lib/calendar';
+	import { DEFAULT_SETTINGS_SECTION, isSettingsSection } from '#lib/settings-sections';
+	import type { SettingsSection } from '#lib/settings-sections';
 	import type { CalendarView } from '#lib/calendar';
 	import { EVENT_COLORS, colorValue } from '#lib/colors';
 	import {
@@ -113,7 +115,6 @@
 	let saveChain: Promise<void> = Promise.resolve();
 
 	let settingsOpen = $state(false);
-	type SettingsSection = 'appearance' | 'general' | 'vault' | 'sync';
 	let settingsSection = $state<SettingsSection>('appearance');
 	let shortcutsOpen = $state(false);
 	let calendarOpen = $state(false);
@@ -247,17 +248,22 @@
 		const syncRoute = () => {
 			if (ready) applyRouteFromLocation();
 		};
+		const syncHash = () => {
+			if (ready) applySettingsFromLocation();
+		};
 
 		document.addEventListener('visibilitychange', flushOnHide);
 		window.addEventListener('pagehide', flushOnPageHide);
 		window.addEventListener('beforeunload', flushOnPageHide);
 		window.addEventListener('popstate', syncRoute);
+		window.addEventListener('hashchange', syncHash);
 
 		return () => {
 			document.removeEventListener('visibilitychange', flushOnHide);
 			window.removeEventListener('pagehide', flushOnPageHide);
 			window.removeEventListener('beforeunload', flushOnPageHide);
 			window.removeEventListener('popstate', syncRoute);
+			window.removeEventListener('hashchange', syncHash);
 		};
 	});
 
@@ -336,6 +342,17 @@
 		closeMenus();
 		settingsSection = section;
 		settingsOpen = true;
+		setRoute(openId);
+	}
+
+	function closeSettings() {
+		settingsOpen = false;
+		setRoute(openId);
+	}
+
+	function selectSettingsSection(section: SettingsSection) {
+		settingsSection = section;
+		setRoute(openId);
 	}
 
 	function exportVaultSettings(): string | null {
@@ -513,9 +530,43 @@
 	function setRoute(id: number | null): void {
 		try {
 			const path = id === null ? '/default' : `/default/${id}`;
-			window.history.replaceState(window.history.state, '', path);
+			const hash = settingsOpen ? `#settings=${settingsSection}` : '';
+			window.history.replaceState(window.history.state, '', `${path}${hash}`);
 		} catch {
 			// History can be unavailable in sandboxed frames.
+		}
+	}
+
+	/** `#settings=sync` opens Settings on the Sync page, `#settings` on the first. */
+	function settingsFromLocation(): SettingsSection | null {
+		if (typeof window === 'undefined') return null;
+		if (window.location.hash === '#settings') return DEFAULT_SETTINGS_SECTION;
+
+		const match = window.location.hash.match(/^#settings=([a-z-]+)$/);
+		return match && isSettingsSection(match[1]) ? match[1] : null;
+	}
+
+	function applySettingsFromLocation(): void {
+		const section = settingsFromLocation();
+		if (!section) {
+			settingsOpen = false;
+			return;
+		}
+
+		settingsOpen = true;
+		settingsSection = section;
+
+		// Name the open page straight away when the URL only said `#settings`.
+		if (window.location.hash === '#settings') {
+			try {
+				window.history.replaceState(
+					window.history.state,
+					'',
+					`${window.location.pathname}${window.location.search}#settings=${section}`
+				);
+			} catch {
+				// History can be unavailable in sandboxed frames.
+			}
 		}
 	}
 
@@ -526,6 +577,8 @@
 	}
 
 	function applyRouteFromLocation(): void {
+		applySettingsFromLocation();
+
 		const id = routeId();
 		if (id === null) {
 			openId = null;
@@ -2441,7 +2494,8 @@
 <SettingsDialog
 	open={settingsOpen}
 	initialSection={settingsSection}
-	onClose={() => (settingsOpen = false)}
+	onClose={closeSettings}
+	onSectionChange={selectSettingsSection}
 	onExport={exportVaultSettings}
 	onImport={importVaultSettings}
 />

@@ -36,22 +36,22 @@
 		syncState,
 		updateDeviceName
 	} from '../sync-store.svelte';
+	import type { SettingsSection } from '../settings-sections';
 	import { tooltip } from '../tooltip';
-
-	type SectionId = 'appearance' | 'general' | 'vault' | 'sync';
 
 	type Props = {
 		open: boolean;
-		initialSection?: SectionId;
+		initialSection?: SettingsSection;
 		onClose: () => void;
+		onSectionChange?: (section: SettingsSection) => void;
 		onExport: () => string | null | Promise<string | null>;
 		onImport: (file: File) => Promise<string | null>;
 	};
 
-	let { open, initialSection, onClose, onExport, onImport }: Props = $props();
+	let { open, initialSection, onClose, onSectionChange, onExport, onImport }: Props = $props();
 
 	const sections: {
-		id: SectionId;
+		id: SettingsSection;
 		label: string;
 		description: string;
 		keywords: string;
@@ -87,7 +87,7 @@
 		}
 	];
 
-	let section = $state<SectionId>('appearance');
+	let section = $state<SettingsSection>('appearance');
 	let search = $state('');
 
 	let exportError = $state('');
@@ -133,7 +133,7 @@
 	$effect(() => {
 		if (!open) return;
 
-		section = initialSection ?? 'appearance';
+		section = untrack(() => initialSection) ?? 'appearance';
 		search = '';
 		exportError = '';
 		exportNotice = '';
@@ -178,6 +178,17 @@
 		return () => {
 			cancelled = true;
 		};
+	});
+
+	// Keep the URL hash in step with the page the user is looking at.
+	$effect(() => {
+		if (!open) return;
+		onSectionChange?.(section);
+	});
+
+	// And follow the hash when it changes from outside the dialog.
+	$effect(() => {
+		if (open && initialSection && initialSection !== section) section = initialSection;
 	});
 
 	$effect(() => {
