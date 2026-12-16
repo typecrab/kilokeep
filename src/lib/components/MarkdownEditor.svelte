@@ -104,6 +104,694 @@
 		return link;
 	}
 
+	/** Only remote, embedded, or relative image sources are rendered. */
+	function imageSource(raw: string): string | null {
+		const src = raw.trim();
+		if (!src) return null;
+
+		const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(src)?.[1].toLowerCase();
+		if (!scheme) return src;
+		if (scheme === 'http' || scheme === 'https' || scheme === 'blob') return src;
+		if (scheme === 'data') return /^data:image\//i.test(src) ? src : null;
+		return null;
+	}
+
+	const SIZE_UNITS = ['px', 'rem', 'em', '%', 'vw', 'vh'];
+
+	type ImageSize = { width: string; height: string };
+
+	/** Normalizes an image size, treating a bare number as pixels. */
+	function sizeValue(raw: string): string | null {
+		const value = raw.trim();
+		if (/^\d*\.?\d+$/.test(value)) return `${value}px`;
+
+		const match = /^(\d*\.?\d+)(px|rem|em|%|vw|vh|vmin|vmax|ch|ex)$/i.exec(value);
+		return match ? `${match[1]}${match[2].toLowerCase()}` : null;
+	}
+
+	function splitSize(value: string): { amount: string; unit: string } {
+		const match = /^(\d*\.?\d+)\s*([a-z%]*)$/i.exec(value.trim());
+		if (!match) return { amount: '', unit: 'px' };
+		return { amount: match[1], unit: match[2] || 'px' };
+	}
+
+	function composeSize(amount: string, unit: string): string {
+		const value = amount.trim();
+		return /^\d*\.?\d+$/.test(value) ? `${value}${unit}` : '';
+	}
+
+	/** Reads the `{width=… height=…}` block that follows an image. */
+	function parseImageAttributes(attributes: string): ImageSize {
+		const size: ImageSize = { width: '', height: '' };
+
+		for (const part of attributes.replace(/[{}]/g, ' ').split(/\s+/)) {
+			const [key, ...rest] = part.split('=');
+			if (rest.length === 0) continue;
+
+			const value = sizeValue(rest.join('=').replace(/^["']|["']$/g, ''));
+			if (!value) continue;
+
+			if (key === 'width' || key === 'w') size.width = value;
+			else if (key === 'height' || key === 'h') size.height = value;
+		}
+
+		return size;
+	}
+
+	function imageAttributes(size: ImageSize): string {
+		const parts = [
+			size.width ? `width=${size.width}` : '',
+			size.height ? `height=${size.height}` : ''
+		].filter(Boolean);
+
+		return parts.length > 0 ? `{${parts.join(' ')}}` : '';
+	}
+
+	/** Places an image size on the preview; CSS transitions animate the change. */
+	function applyImageSize(wrapper: HTMLElement, image: HTMLImageElement, size: ImageSize): void {
+		wrapper.style.width = '';
+		image.style.width = '';
+		image.style.height = '';
+		image.style.maxHeight = '';
+
+		if (size.width) {
+			// Percentages resolve against the line, so they belong on the wrapper.
+			if (size.width.endsWith('%')) {
+				wrapper.style.width = size.width;
+				image.style.width = '100%';
+			} else {
+				image.style.width = size.width;
+			}
+		}
+
+		if (size.height) {
+			image.style.height = size.height;
+			image.style.maxHeight = 'none';
+		}
+	}
+
+	/** Image preview shared by the editor and rendered table cells. */
+	function createImage(src: string, alt: string, size?: ImageSize): HTMLElement {
+		const wrapper = document.createElement('span');
+		wrapper.className = 'cm-md-image';
+
+		const image = document.createElement('img');
+		image.src = src;
+		image.alt = alt;
+		image.loading = 'lazy';
+		image.decoding = 'async';
+		image.draggable = false;
+
+		applyImageSize(wrapper, image, size ?? { width: '', height: '' });
+
+		const fallback = document.createElement('span');
+		fallback.className = 'cm-md-image-fallback';
+		fallback.textContent = alt ? `${alt} — image not available` : 'Image not available';
+		fallback.hidden = true;
+
+		image.addEventListener('error', () => {
+			image.hidden = true;
+			fallback.hidden = false;
+		});
+
+		wrapper.append(image, fallback);
+		return wrapper;
+	}
+
+	type ImageAnimation = '' | 'grow' | 'edit';
+
+	/** State shared by a preview's DOM listeners across widget updates. */
+	type ImageRuntime = {
+		src: string;
+		alt: string;
+		markdown: string;
+		attributes: string;
+		size: ImageSize;
+		animation: ImageAnimation;
+		popover: HTMLElement | null;
+		detach: (() => void) | null;
+	};
+
+	const imageRuntimes = new WeakMap<HTMLElement, ImageRuntime>();
+
+	function iconSvg(paths: string[]): SVGSVGElement {
+		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svg.setAttribute('viewBox', '0 0 24 24');
+		svg.setAttribute('width', '12');
+		svg.setAttribute('height', '12');
+		svg.setAttribute('fill', 'none');
+		svg.setAttribute('stroke', 'currentColor');
+		svg.setAttribute('stroke-width', '2');
+		svg.setAttribute('stroke-linecap', 'round');
+		svg.setAttribute('stroke-linejoin', 'round');
+		svg.setAttribute('aria-hidden', 'true');
+
+		for (const d of paths) {
+			const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+			path.setAttribute('d', d);
+			svg.append(path);
+		}
+
+		return svg;
+	}
+
+	function imageFilename(src: string, alt: string): string {
+		const base = (text: string) =>
+			text
+				.replace(/[\\/:*?"<>|]+/g, ' ')
+				.trim()
+				.slice(0, 60);
+		const name = base(alt) || 'image';
+
+		if (src.startsWith('data:')) {
+			const mime = /^data:image\/([a-z0-9.+-]+)/i.exec(src)?.[1]?.toLowerCase() ?? '';
+			const ext = mime === 'jpeg' ? 'jpg' : mime.replace(/\+.*$/, '') || 'png';
+			return `${name}.${ext}`;
+		}
+
+		try {
+			const url = new URL(src, window.location.href);
+			const file = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+			if (file && /\.[a-z0-9]{2,5}$/i.test(file)) return file;
+		} catch {
+			// Keep the alt-based name.
+		}
+
+		return name;
+	}
+
+	/** Saves the image under its own name, fetching first so cross-origin links download. */
+	async function downloadImage(src: string, alt: string): Promise<void> {
+		let href = src;
+		let revoke = false;
+
+		try {
+			const response = await fetch(src, { credentials: 'omit' });
+			if (response.ok) {
+				href = URL.createObjectURL(await response.blob());
+				revoke = true;
+			}
+		} catch {
+			// Some hosts block cross-origin fetches; fall back to the direct URL.
+		}
+
+		const link = document.createElement('a');
+		link.href = href;
+		link.download = imageFilename(src, alt);
+		link.rel = 'noreferrer';
+		if (!revoke) link.target = '_blank';
+		document.body.append(link);
+		link.click();
+		link.remove();
+
+		if (revoke) setTimeout(() => URL.revokeObjectURL(href), 1000);
+	}
+
+	function sizeField(
+		label: string,
+		value: string
+	): { row: HTMLElement; amount: HTMLInputElement; unit: HTMLSelectElement } {
+		const row = document.createElement('label');
+		row.className = 'cm-md-size-row';
+
+		const name = document.createElement('span');
+		name.className = 'cm-md-size-label';
+		name.textContent = label;
+
+		const parsed = splitSize(value);
+		const amount = document.createElement('input');
+		amount.type = 'text';
+		amount.inputMode = 'decimal';
+		amount.autocomplete = 'off';
+		amount.placeholder = 'auto';
+		amount.value = parsed.amount;
+
+		const unit = document.createElement('select');
+		for (const option of SIZE_UNITS) {
+			const entry = document.createElement('option');
+			entry.value = option;
+			entry.textContent = option;
+			unit.append(entry);
+		}
+		unit.value = SIZE_UNITS.includes(parsed.unit) ? parsed.unit : 'px';
+
+		row.append(name, amount, unit);
+		return { row, amount, unit };
+	}
+
+	class ImageWidget extends WidgetType {
+		private readonly view: EditorView;
+		private readonly src: string;
+		private readonly alt: string;
+		private readonly size: ImageSize;
+		private readonly markdown: string;
+		private readonly attributes: string;
+		private readonly animation: ImageAnimation;
+
+		constructor(
+			view: EditorView,
+			src: string,
+			alt: string,
+			size: ImageSize,
+			markdown: string,
+			attributes: string,
+			animation: ImageAnimation
+		) {
+			super();
+			this.view = view;
+			this.src = src;
+			this.alt = alt;
+			this.size = size;
+			this.markdown = markdown;
+			this.attributes = attributes;
+			this.animation = animation;
+		}
+
+		eq(other: WidgetType): boolean {
+			return (
+				other instanceof ImageWidget &&
+				other.src === this.src &&
+				other.alt === this.alt &&
+				other.markdown === this.markdown &&
+				other.attributes === this.attributes &&
+				other.animation === this.animation
+			);
+		}
+
+		/**
+		 * Keeps the mounted picture and animates size and state changes instead
+		 * of redrawing the image from scratch.
+		 */
+		updateDOM(dom: HTMLElement): boolean {
+			const runtime = imageRuntimes.get(dom);
+			const image = dom.querySelector('img');
+			if (!runtime || !image) return false;
+
+			const editing = this.animation === 'edit' && runtime.animation === 'edit';
+			if (!editing && this.markdown !== runtime.markdown) return false;
+
+			const resized = this.attributes !== runtime.attributes;
+			const media = this.src !== runtime.src || this.alt !== runtime.alt;
+
+			runtime.src = this.src;
+			runtime.alt = this.alt;
+			runtime.markdown = this.markdown;
+			runtime.attributes = this.attributes;
+			runtime.size = this.size;
+			runtime.animation = this.animation;
+
+			if (media) {
+				image.hidden = false;
+				image.alt = this.alt;
+				if (image.getAttribute('src') !== this.src) image.src = this.src;
+
+				const fallback = dom.querySelector<HTMLElement>('.cm-md-image-fallback');
+				if (fallback) {
+					fallback.hidden = true;
+					fallback.textContent = this.alt
+						? `${this.alt} — image not available`
+						: 'Image not available';
+				}
+			}
+
+			if (resized) applyImageSize(dom, image, this.size);
+
+			dom.classList.toggle('is-growing', this.animation === 'grow');
+			dom.classList.toggle('is-editing', this.animation === 'edit');
+			return true;
+		}
+
+		toDOM(): HTMLElement {
+			const wrapper = createImage(this.src, this.alt, this.size);
+			const image = wrapper.querySelector('img');
+			if (!image) return wrapper;
+
+			const runtime: ImageRuntime = {
+				src: this.src,
+				alt: this.alt,
+				markdown: this.markdown,
+				attributes: this.attributes,
+				size: this.size,
+				animation: this.animation,
+				popover: null,
+				detach: null
+			};
+			imageRuntimes.set(wrapper, runtime);
+
+			wrapper.classList.toggle('is-growing', this.animation === 'grow');
+			wrapper.classList.toggle('is-editing', this.animation === 'edit');
+
+			const closePopover = () => {
+				runtime.detach?.();
+				runtime.detach = null;
+				runtime.popover?.remove();
+				runtime.popover = null;
+			};
+
+			const position = (): number => {
+				let pos: number;
+				try {
+					pos = this.view.posAtDOM(wrapper);
+				} catch {
+					return -1;
+				}
+				// The inline edit preview sits after the source text; step back to
+				// the start of the `![alt](src){…}` range.
+				if (runtime.animation === 'edit') {
+					pos -= runtime.markdown.length + runtime.attributes.length;
+				}
+				return Math.max(0, pos);
+			};
+
+			const write = (size: ImageSize) => {
+				const start = position();
+				if (start < 0) return;
+
+				this.view.dispatch({
+					changes: {
+						from: start,
+						to: start + runtime.markdown.length + runtime.attributes.length,
+						insert: runtime.markdown + imageAttributes(size)
+					}
+				});
+			};
+
+			// Clicking the picture reveals its markdown with the caret after `{}`.
+			image.addEventListener('mousedown', (event) => {
+				if (event.button !== 0) return;
+				event.preventDefault();
+				event.stopPropagation();
+
+				const start = position();
+				if (start < 0) return;
+
+				const end = start + runtime.markdown.length + runtime.attributes.length;
+				this.view.dispatch({ selection: { anchor: end } });
+				this.view.focus();
+			});
+
+			const download = document.createElement('button');
+			download.type = 'button';
+			download.className = 'cm-md-image-download';
+			download.setAttribute('aria-label', 'Download image');
+			attachTooltip(download, 'Download image');
+			download.append(
+				iconSvg(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'm7 10 5 5 5-5', 'M12 15V3'])
+			);
+			download.addEventListener('mousedown', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+			});
+			download.addEventListener('click', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+				void downloadImage(this.src, this.alt);
+			});
+			wrapper.append(download);
+
+			const handle = document.createElement('button');
+			handle.type = 'button';
+			handle.className = 'cm-md-image-handle';
+			handle.setAttribute('aria-label', 'Resize image');
+			attachTooltip(handle, 'Drag to resize · Click for exact size');
+			// The iOS-style resize affordance is an arc hugging the corner.
+			handle.append(iconSvg(['M21 5v8a8 8 0 0 1-8 8H5']));
+			handle.addEventListener('keydown', (event) => {
+				if (event.key === 'Enter' || event.key === ' ') {
+					event.preventDefault();
+					open();
+				}
+			});
+			wrapper.append(handle);
+
+			const hint = document.createElement('span');
+			hint.className = 'cm-md-image-hint';
+			const shift = document.createElement('span');
+			shift.className = 'cm-md-image-shift';
+			attachTooltip(shift, 'Shift');
+			shift.append(iconSvg(['M9 18v-6H5l7-7 7 7h-4v6H9z']));
+			hint.append(
+				document.createTextNode('Hold '),
+				shift,
+				document.createTextNode(' for uniform scale')
+			);
+			hint.addEventListener('mousedown', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+			});
+			wrapper.append(hint);
+
+			const open = () => {
+				if (runtime.popover) return;
+
+				const popover = document.createElement('div');
+				popover.className = 'cm-md-image-size';
+				popover.setAttribute('role', 'dialog');
+				popover.setAttribute('aria-label', 'Image size');
+
+				const width = sizeField('W', runtime.size.width);
+				const height = sizeField('H', runtime.size.height);
+
+				const actions = document.createElement('div');
+				actions.className = 'cm-md-size-actions';
+
+				const apply = document.createElement('button');
+				apply.type = 'button';
+				apply.className = 'cm-md-size-apply';
+				apply.textContent = 'Set';
+
+				const reset = document.createElement('button');
+				reset.type = 'button';
+				reset.className = 'cm-md-size-reset';
+				reset.textContent = 'Auto';
+
+				actions.append(apply, reset);
+				popover.append(width.row, height.row, actions);
+				document.body.append(popover);
+
+				apply.addEventListener('click', () => {
+					closePopover();
+					write({
+						width: composeSize(width.amount.value, width.unit.value),
+						height: composeSize(height.amount.value, height.unit.value)
+					});
+				});
+				reset.addEventListener('click', () => {
+					closePopover();
+					write({ width: '', height: '' });
+				});
+				popover.addEventListener('keydown', (event) => {
+					if (event.key === 'Escape') {
+						event.preventDefault();
+						event.stopPropagation();
+						closePopover();
+					} else if (event.key === 'Enter') {
+						event.preventDefault();
+						apply.click();
+					}
+				});
+
+				const outside = (event: MouseEvent) => {
+					if (!popover.contains(event.target as Node)) closePopover();
+				};
+				const dismiss = () => closePopover();
+				window.addEventListener('mousedown', outside, true);
+				window.addEventListener('scroll', dismiss, true);
+				window.addEventListener('resize', dismiss);
+
+				runtime.detach = () => {
+					window.removeEventListener('mousedown', outside, true);
+					window.removeEventListener('scroll', dismiss, true);
+					window.removeEventListener('resize', dismiss);
+				};
+				runtime.popover = popover;
+
+				const anchor = handle.getBoundingClientRect();
+				const box = popover.getBoundingClientRect();
+				const left = Math.min(
+					window.innerWidth - box.width - 8,
+					Math.max(8, anchor.right - box.width)
+				);
+				const top =
+					anchor.bottom + box.height + 12 < window.innerHeight
+						? anchor.bottom + 6
+						: anchor.top - box.height - 6;
+				popover.style.left = `${left}px`;
+				popover.style.top = `${Math.max(8, top)}px`;
+
+				width.amount.focus();
+				width.amount.select();
+			};
+
+			let drag: {
+				pointer: number;
+				x: number;
+				y: number;
+				width: number;
+				height: number;
+				moved: boolean;
+			} | null = null;
+
+			handle.addEventListener('mousedown', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+			});
+
+			handle.addEventListener('pointerdown', (event) => {
+				if (event.button !== 0) return;
+				event.preventDefault();
+				event.stopPropagation();
+				closePopover();
+
+				const rect = image.getBoundingClientRect();
+				wrapper.style.width = '';
+				image.style.width = `${rect.width}px`;
+				image.style.height = `${rect.height}px`;
+				image.style.maxHeight = 'none';
+
+				drag = {
+					pointer: event.pointerId,
+					x: event.clientX,
+					y: event.clientY,
+					width: rect.width,
+					height: rect.height,
+					moved: false
+				};
+				handle.setPointerCapture(event.pointerId);
+				wrapper.classList.add('is-resizing');
+			});
+
+			handle.addEventListener('pointermove', (event) => {
+				if (!drag) return;
+				event.preventDefault();
+
+				const dx = event.clientX - drag.x;
+				const dy = event.clientY - drag.y;
+				if (!drag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+				drag.moved = true;
+
+				let width = Math.max(32, drag.width + dx);
+				let height = Math.max(32, drag.height + dy);
+				if (event.shiftKey) {
+					// Uniform scale: follow the dominant axis and keep the ratio.
+					const scale = Math.abs(dx) >= Math.abs(dy) ? width / drag.width : height / drag.height;
+					width = Math.max(32, drag.width * scale);
+					height = Math.max(32, drag.height * scale);
+				}
+
+				image.style.width = `${Math.round(width)}px`;
+				image.style.height = `${Math.round(height)}px`;
+			});
+
+			const end = (event: PointerEvent) => {
+				if (!drag) return;
+
+				const moved = drag.moved;
+				drag = null;
+				wrapper.classList.remove('is-resizing');
+				if (handle.hasPointerCapture(event.pointerId)) {
+					handle.releasePointerCapture(event.pointerId);
+				}
+
+				if (!moved) {
+					open();
+					return;
+				}
+
+				const rect = image.getBoundingClientRect();
+				write({ width: `${Math.round(rect.width)}px`, height: `${Math.round(rect.height)}px` });
+			};
+
+			handle.addEventListener('pointerup', end);
+			handle.addEventListener('pointercancel', (event) => {
+				if (!drag) return;
+				drag = null;
+				wrapper.classList.remove('is-resizing');
+				if (handle.hasPointerCapture(event.pointerId)) {
+					handle.releasePointerCapture(event.pointerId);
+				}
+				applyImageSize(wrapper, image, runtime.size);
+			});
+
+			return wrapper;
+		}
+
+		destroy(dom: HTMLElement): void {
+			const runtime = imageRuntimes.get(dom);
+			if (runtime) {
+				runtime.detach?.();
+				runtime.detach = null;
+				runtime.popover?.remove();
+				runtime.popover = null;
+				imageRuntimes.delete(dom);
+			}
+
+			for (const element of [
+				dom.querySelector<HTMLElement>('.cm-md-image-shift'),
+				dom.querySelector<HTMLElement>('.cm-md-image-download'),
+				dom.querySelector<HTMLElement>('.cm-md-image-handle')
+			]) {
+				if (!element) continue;
+				tooltipCleanups.get(element)?.();
+				tooltipCleanups.delete(element);
+			}
+		}
+	}
+
+	function trailingImageAttributes(doc: Text, to: number): string {
+		const after = doc.sliceString(to, Math.min(doc.length, to + 96));
+		const block = /^\{\s*([^}\n]*)\}/.exec(after);
+		return block && /(?:^|\s)(width|height)\s*=/.test(block[1]) ? block[0] : '';
+	}
+
+	/** The `![alt](src){…}` range the selection touches, if any. */
+	function touchedImage(state: EditorState): { from: number; to: number } | null {
+		let found: { from: number; to: number } | null = null;
+
+		syntaxTree(state).iterate({
+			enter: (node) => {
+				if (found) return false;
+				if (node.name !== 'Image') return;
+
+				const to = node.to + trailingImageAttributes(state.doc, node.to).length;
+				if (selectionTouches(state, node.from, to, 0)) {
+					found = { from: node.from, to };
+					return false;
+				}
+			}
+		});
+
+		return found;
+	}
+
+	type ImageGrow = { from: number; to: number };
+
+	/** Remembers an image the caret just left, so its preview grows back in. */
+	const imageGrow = StateField.define<ImageGrow | null>({
+		create: () => null,
+		update(value, tr) {
+			let next = value;
+			if (next && tr.docChanged) {
+				next = {
+					from: tr.changes.mapPos(next.from, -1),
+					to: tr.changes.mapPos(next.to, 1)
+				};
+			}
+
+			if (!tr.docChanged && !tr.selection) return next;
+
+			const rawBefore = touchedImage(tr.startState);
+			const before = rawBefore
+				? { from: tr.changes.mapPos(rawBefore.from, -1), to: tr.changes.mapPos(rawBefore.to, 1) }
+				: null;
+			const after = touchedImage(tr.state);
+
+			if (after) return null;
+			if (before) return { from: before.from, to: before.to };
+			return next;
+		}
+	});
+
 	type Alignment = 'left' | 'center' | 'right' | null;
 
 	/** Splits one GFM table line into cells, honouring escaped pipes. */
@@ -151,7 +839,7 @@
 		open: (id: number) => void
 	): void {
 		const pattern =
-			/\[\[(\d+)\]\]|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|_([^_]+)_|\[([^\]]+)\]\(([^)\s]+)\)/g;
+			/\[\[(\d+)\]\]|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|_([^_]+)_|\[([^\]]+)\]\(([^)\s]+)\)|!\[([^\]]*)\]\(([^)\s]+)\)/g;
 		let last = 0;
 
 		for (const match of text.matchAll(pattern)) {
@@ -197,6 +885,13 @@
 				const emphasis = document.createElement('em');
 				appendTableCellContent(emphasis, match[6] ?? match[7], lookup, open);
 				parent.append(emphasis);
+				continue;
+			}
+
+			if (match[10] !== undefined) {
+				const src = imageSource(match[11]);
+				if (src) parent.append(createImage(src, match[10]));
+				else parent.append(document.createTextNode(match[0]));
 				continue;
 			}
 
@@ -384,6 +1079,7 @@
 		const doc = state.doc;
 		const tree = syntaxTree(state);
 		const tableRanges: [number, number][] = [];
+		const grow = state.field(imageGrow, false) ?? null;
 
 		tree.iterate({
 			enter: (node) => {
@@ -395,6 +1091,47 @@
 					// Tables render as block widgets in the table state field. Skip
 					// their inline marks so both previews never fight over the text.
 					tableRanges.push([from, to]);
+					return false;
+				}
+
+				if (name === 'Image') {
+					// `![alt](src)` renders in place, with an optional trailing
+					// `{width=… height=…}` written by the resize handle.
+					const markdown = doc.sliceString(from, to);
+					const attributes = trailingImageAttributes(doc, to);
+					const parsed = /^!\[([^\]]*)\]\(\s*<?(.+?)>?(?:\s+["'][^"']*["'])?\s*\)$/.exec(markdown);
+					const src = parsed ? imageSource(parsed[2]) : null;
+					const end = to + attributes.length;
+
+					if (parsed && src) {
+						const size = parseImageAttributes(attributes);
+
+						if (selectionTouches(state, from, end, 0)) {
+							// Editing: the markdown stays visible on its line, with a
+							// half-size preview rendered below it. Stored values stay untouched.
+							ranges.push(
+								Decoration.widget({
+									widget: new ImageWidget(view, src, parsed[1], size, markdown, attributes, 'edit'),
+									side: 1
+								}).range(end)
+							);
+						} else {
+							const growing = grow && grow.from === from && grow.to === end;
+							ranges.push(
+								Decoration.replace({
+									widget: new ImageWidget(
+										view,
+										src,
+										parsed[1],
+										size,
+										markdown,
+										attributes,
+										growing ? 'grow' : ''
+									)
+								}).range(from, end)
+							);
+						}
+					}
 					return false;
 				}
 
@@ -706,6 +1443,154 @@
 				flex: 'none',
 				color: 'var(--text-muted)'
 			},
+			'.cm-md-image': {
+				position: 'relative',
+				display: 'inline-block',
+				maxWidth: '100%',
+				verticalAlign: 'top',
+				padding: '2px 0',
+				transition: 'width 160ms ease'
+			},
+			'.cm-md-image.is-editing': {
+				display: 'block',
+				width: 'fit-content',
+				marginTop: '8px',
+				zoom: '0.5',
+				transformOrigin: 'left center',
+				animation: 'cm-md-image-shrink 140ms ease'
+			},
+			'.cm-md-image.is-growing': {
+				animation: 'cm-md-image-grow 160ms ease'
+			},
+			'.cm-md-image img': {
+				display: 'block',
+				maxWidth: '100%',
+				maxHeight: '440px',
+				border: '1px solid var(--line)',
+				borderRadius: '8px',
+				transition: 'width 160ms ease, height 160ms ease'
+			},
+			'.cm-md-image.is-resizing, .cm-md-image.is-resizing img': {
+				transition: 'none'
+			},
+			'.cm-md-image img[hidden], .cm-md-image-fallback[hidden]': {
+				display: 'none'
+			},
+			'.cm-md-image-fallback': {
+				display: 'inline-block',
+				padding: '6px 10px',
+				border: '1px dashed var(--line-strong)',
+				borderRadius: '8px',
+				color: 'var(--text-faint)',
+				fontSize: '12px'
+			},
+			'.cm-md-image-download': {
+				appearance: 'none',
+				position: 'absolute',
+				top: '6px',
+				right: '6px',
+				zIndex: '5',
+				display: 'grid',
+				placeItems: 'center',
+				width: '24px',
+				height: '24px',
+				padding: '0',
+				border: '1px solid var(--line)',
+				borderRadius: '8px',
+				backgroundColor: 'var(--bg)',
+				boxShadow: '0 2px 8px rgba(0, 0, 0, 0.22)',
+				color: 'var(--text)',
+				opacity: '0',
+				cursor: 'pointer',
+				transition: 'opacity 140ms ease, transform 140ms ease'
+			},
+			'.cm-md-image-handle': {
+				appearance: 'none',
+				position: 'absolute',
+				right: '-2px',
+				bottom: '0',
+				zIndex: '5',
+				width: '24px',
+				height: '24px',
+				padding: '0',
+				border: '0',
+				backgroundColor: 'transparent',
+				boxShadow: 'none',
+				color: 'var(--text)',
+				opacity: '0',
+				cursor: 'nwse-resize',
+				touchAction: 'none',
+				transition: 'opacity 140ms ease'
+			},
+			'.cm-md-image-download:hover': {
+				transform: 'scale(1.06)'
+			},
+			'.cm-md-image-download:active': {
+				transform: 'scale(0.94)'
+			},
+			'.cm-md-image:hover .cm-md-image-download, .cm-md-image:hover .cm-md-image-handle, .cm-md-image-download:focus-visible, .cm-md-image-handle:focus-visible, .cm-md-image.is-resizing .cm-md-image-handle':
+				{
+					opacity: '1'
+				},
+			'.cm-md-image-download svg': {
+				width: '12px',
+				height: '12px'
+			},
+			'.cm-md-image-handle svg': {
+				width: '24px',
+				height: '24px'
+			},
+			'.cm-md-image.is-editing .cm-md-image-handle, .cm-md-image.is-editing .cm-md-image-download, .cm-md-image.is-editing .cm-md-image-hint':
+				{
+					opacity: '0',
+					pointerEvents: 'none'
+				},
+			'.cm-md-image-hint': {
+				position: 'absolute',
+				left: '50%',
+				bottom: 'calc(100% + 10px)',
+				zIndex: '6',
+				display: 'inline-flex',
+				alignItems: 'center',
+				gap: '5px',
+				padding: '5px 11px 5px 8px',
+				border: '0.5px solid rgba(255, 255, 255, 0.18)',
+				borderRadius: '999px',
+				backgroundColor: 'rgba(28, 28, 30, 0.7)',
+				backdropFilter: 'saturate(180%) blur(18px)',
+				WebkitBackdropFilter: 'saturate(180%) blur(18px)',
+				boxShadow: '0 4px 16px rgba(0, 0, 0, 0.26)',
+				color: '#fff',
+				fontFamily:
+					'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif',
+				fontSize: '11px',
+				fontWeight: '500',
+				letterSpacing: '0.005em',
+				lineHeight: '1.3',
+				whiteSpace: 'nowrap',
+				transform: 'translateX(-50%)',
+				opacity: '0',
+				pointerEvents: 'none',
+				transition: 'opacity 120ms ease'
+			},
+			'.cm-md-image.is-resizing .cm-md-image-hint': {
+				opacity: '1'
+			},
+			'.cm-md-image-shift': {
+				display: 'inline-flex',
+				alignItems: 'center',
+				justifyContent: 'center',
+				width: '17px',
+				height: '17px',
+				border: '0.5px solid rgba(255, 255, 255, 0.26)',
+				borderRadius: '5px',
+				backgroundColor: 'rgba(255, 255, 255, 0.16)',
+				color: '#fff'
+			},
+			'.cm-md-image-shift svg': {
+				width: '11px',
+				height: '11px'
+			},
 			'.cm-md-hr': {
 				position: 'relative',
 				padding: '0.55em 0'
@@ -779,6 +1664,9 @@
 				fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
 				fontSize: '0.9em'
 			},
+			'.cm-md-table .cm-md-image img': {
+				maxHeight: '160px'
+			},
 			'.cm-md-table .cm-md-cell-link': {
 				color: 'var(--text)',
 				textDecoration: 'underline',
@@ -801,6 +1689,7 @@
 			if (!update.docChanged || applying) return;
 			onchange(update.state.doc.toString());
 		}),
+		imageGrow,
 		syntaxHighlighting(highlight),
 		livePreview,
 		tableBlocks,
@@ -868,5 +1757,119 @@
 
 	.markdown-editor :global(.cm-focused) {
 		outline: none;
+	}
+
+	@keyframes -global-cm-md-image-shrink {
+		from {
+			transform: scale(2);
+		}
+		to {
+			transform: scale(1);
+		}
+	}
+
+	@keyframes -global-cm-md-image-grow {
+		from {
+			transform: scale(0.5);
+		}
+		to {
+			transform: scale(1);
+		}
+	}
+
+	/* Fixed so the editor's scroll container never clips it. */
+	:global(.cm-md-image-size) {
+		position: fixed;
+		z-index: 90;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 6px;
+		width: min(220px, calc(100vw - 16px));
+		padding: 8px;
+		border: 1px solid var(--line);
+		border-radius: 9px;
+		background: var(--bg);
+		box-shadow: var(--shadow-pop);
+		color: var(--text-soft);
+		font-family: inherit;
+		font-size: 11.5px;
+	}
+
+	:global(.cm-md-image-size *),
+	:global(.cm-md-image-size) {
+		box-sizing: border-box;
+	}
+
+	:global(.cm-md-size-row) {
+		display: grid;
+		grid-template-columns: 14px minmax(0, 1fr) 56px;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	:global(.cm-md-size-label) {
+		color: var(--text-muted);
+		font-size: 11px;
+	}
+
+	:global(.cm-md-image-size input),
+	:global(.cm-md-image-size select) {
+		width: 100%;
+		min-width: 0;
+		height: 24px;
+		border: 1px solid var(--line);
+		border-radius: 6px;
+		background: var(--overlay-1);
+		color: var(--text);
+		font: inherit;
+		font-size: 11.5px;
+		outline: none;
+	}
+
+	:global(.cm-md-image-size input) {
+		padding: 0 6px;
+	}
+
+	:global(.cm-md-image-size select) {
+		padding: 0 4px;
+		color: var(--text-soft);
+		cursor: pointer;
+	}
+
+	:global(.cm-md-image-size input:focus),
+	:global(.cm-md-image-size select:focus) {
+		border-color: var(--text-muted);
+	}
+
+	:global(.cm-md-size-actions) {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: 6px;
+		min-width: 0;
+	}
+
+	:global(.cm-md-size-actions button) {
+		width: 100%;
+		min-width: 0;
+		height: 26px;
+		border: 1px solid var(--line);
+		border-radius: 6px;
+		background: transparent;
+		color: var(--text-soft);
+		font: inherit;
+		font-size: 11.5px;
+		cursor: pointer;
+	}
+
+	:global(.cm-md-size-actions button:hover) {
+		border-color: var(--text-muted);
+		color: var(--text);
+	}
+
+	:global(.cm-md-size-apply) {
+		border-color: var(--line-strong);
+		background: var(--overlay-2);
+		color: var(--text);
 	}
 </style>
