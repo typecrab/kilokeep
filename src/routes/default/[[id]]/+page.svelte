@@ -25,6 +25,7 @@
 	import SquareCheckBig from '@lucide/svelte/icons/square-check-big';
 	import Sun from '@lucide/svelte/icons/sun';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
+	import Type from '@lucide/svelte/icons/type';
 	import Wifi from '@lucide/svelte/icons/wifi';
 	import WifiOff from '@lucide/svelte/icons/wifi-off';
 	import X from '@lucide/svelte/icons/x';
@@ -55,7 +56,15 @@
 	} from '#lib/dates';
 	import { db, VAULT_ID, openDatabase } from '#lib/db';
 	import { countWords, createNoteUid, nextNoteId, preview, seedNotes } from '#lib/notes';
-	import { initPreferences, preferences } from '#lib/preferences.svelte';
+	import {
+		initPreferences,
+		preferences,
+		READER_SCALE_MAX,
+		READER_SCALE_MIN,
+		READER_SCALE_STEP,
+		setReaderScale
+	} from '#lib/preferences.svelte';
+	import Slider from '#lib/components/Slider.svelte';
 	import { noteSearchScore } from '#lib/search';
 	import { collectTags, getTagHint, parseTags, tagsToText } from '#lib/tags';
 	import { tooltip } from '#lib/tooltip';
@@ -1929,6 +1938,7 @@
 
 		<section
 			class="reader"
+			style="--reader-scale: {preferences.readerScale}"
 			aria-label={calendarOpen
 				? 'Calendar'
 				: missingId !== null
@@ -2161,6 +2171,21 @@
 													<span>Convert to</span>
 												</span>
 											</button>
+											<Slider
+												label="Text size"
+												suffix="%"
+												value={preferences.readerScale * 100}
+												min={READER_SCALE_MIN * 100}
+												max={READER_SCALE_MAX * 100}
+												step={READER_SCALE_STEP * 100}
+												defaultValue={100}
+												onchange={(next) => setReaderScale(next / 100)}
+											>
+												{#snippet icon()}
+													<Type size={14} strokeWidth={1.75} aria-hidden="true" />
+												{/snippet}
+											</Slider>
+
 											<button
 												type="button"
 												class="danger"
@@ -3746,7 +3771,7 @@
 		right: auto;
 		left: 0;
 		z-index: 60;
-		min-width: 150px;
+		min-width: 208px;
 		transform-origin: top left;
 	}
 
@@ -3901,7 +3926,7 @@
 		outline: none;
 		background: transparent;
 		color: var(--text);
-		font-size: 26px;
+		font-size: calc(26px * var(--reader-scale, 1));
 		font-weight: 600;
 		letter-spacing: -0.02em;
 		line-height: 1.3;
@@ -4373,7 +4398,7 @@
 		}
 
 		.title-input {
-			font-size: 20px;
+			font-size: calc(20px * var(--reader-scale, 1));
 		}
 
 		.reader-foot {

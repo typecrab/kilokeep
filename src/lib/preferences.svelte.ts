@@ -49,6 +49,17 @@ const THEME_KEY = 'kilokeep-theme-mode';
 const INTERFACE_KEY = 'kilokeep-interface-font';
 const EDITOR_KEY = 'kilokeep-editor-font';
 const WEEK_KEY = 'kilokeep-week-start';
+const READER_SCALE_KEY = 'kilokeep-reader-scale';
+
+/** Reader text size: 100% is the default. */
+export const READER_SCALE_MIN = 0.5;
+export const READER_SCALE_MAX = 2.5;
+export const READER_SCALE_STEP = 0.05;
+
+function clampReaderScale(value: number): number {
+	if (!Number.isFinite(value)) return 1;
+	return Math.min(READER_SCALE_MAX, Math.max(READER_SCALE_MIN, Number(value.toFixed(3))));
+}
 
 function browser(): boolean {
 	return typeof window !== 'undefined' && typeof document !== 'undefined';
@@ -96,6 +107,20 @@ function readEditorFont(): EditorFontId {
 	return 'system';
 }
 
+function readReaderScale(): number {
+	if (!browser()) return 1;
+
+	try {
+		const raw = localStorage.getItem(READER_SCALE_KEY);
+		const stored = raw === null || raw === '' ? Number.NaN : Number(raw);
+		if (Number.isFinite(stored)) return clampReaderScale(stored);
+	} catch {
+		// Ignore storage failures.
+	}
+
+	return 1;
+}
+
 function readWeekStart(): WeekStart {
 	if (!browser()) return 0;
 
@@ -110,7 +135,8 @@ export const preferences = $state({
 	themeMode: readThemeMode(),
 	interfaceFont: readInterfaceFont(),
 	editorFont: readEditorFont(),
-	weekStart: readWeekStart()
+	weekStart: readWeekStart(),
+	readerScale: readReaderScale()
 });
 
 let initialized = false;
@@ -185,6 +211,11 @@ export function setEditorFont(id: EditorFontId): void {
 	preferences.editorFont = id;
 	persist(EDITOR_KEY, id);
 	applyFonts();
+}
+
+export function setReaderScale(value: number): void {
+	preferences.readerScale = clampReaderScale(value);
+	persist(READER_SCALE_KEY, String(preferences.readerScale));
 }
 
 export function setWeekStart(value: WeekStart): void {

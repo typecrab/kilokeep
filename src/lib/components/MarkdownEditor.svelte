@@ -576,7 +576,7 @@
 			'&': {
 				backgroundColor: 'transparent',
 				color: 'var(--text-soft)',
-				fontSize: '15px'
+				fontSize: 'calc(15px * var(--reader-scale, 1))'
 			},
 			'.cm-content': {
 				padding: '0 0 8px',
