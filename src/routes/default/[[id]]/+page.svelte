@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import Activity from '@lucide/svelte/icons/activity';
 	import Bell from '@lucide/svelte/icons/bell';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import Calendar from '@lucide/svelte/icons/calendar';
@@ -18,11 +19,14 @@
 	import Minimize2 from '@lucide/svelte/icons/minimize-2';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Plus from '@lucide/svelte/icons/plus';
+	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import Search from '@lucide/svelte/icons/search';
 	import Settings from '@lucide/svelte/icons/settings';
 	import SquareCheckBig from '@lucide/svelte/icons/square-check-big';
 	import Sun from '@lucide/svelte/icons/sun';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
+	import Wifi from '@lucide/svelte/icons/wifi';
+	import WifiOff from '@lucide/svelte/icons/wifi-off';
 	import X from '@lucide/svelte/icons/x';
 	import { flip } from 'svelte/animate';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -48,12 +52,20 @@
 		formatWhen
 	} from '#lib/dates';
 	import { db, VAULT_ID, openDatabase } from '#lib/db';
-	import { countWords, nextNoteId, preview, seedNotes } from '#lib/notes';
+	import { countWords, createNoteUid, nextNoteId, preview, seedNotes } from '#lib/notes';
 	import { initPreferences, preferences } from '#lib/preferences.svelte';
 	import { noteSearchScore } from '#lib/search';
 	import { collectTags, getTagHint, parseTags, tagsToText } from '#lib/tags';
 	import { tooltip } from '#lib/tooltip';
 	import type { Note, NoteKind, ScheduleRange } from '#lib/types';
+	import type { VaultData } from '#lib/types';
+	import {
+		initSync,
+		pingDevice,
+		publishLocalVault,
+		syncNow,
+		syncState
+	} from '#lib/sync-store.svelte';
 	import {
 		VAULT_FILE_EXTENSION,
 		deserializeVault,
@@ -66,7 +78,10 @@
 	let nextId = $state(0);
 	let openId = $state<number | null>(null);
 	let missingId = $state<number | null>(null);
-	let openMenu = $state<'notes' | 'plus' | 'filter' | 'schedule' | null>(null);
+	let openMenu = $state<'notes' | 'plus' | 'filter' | 'schedule' | 'sync' | null>(null);
+	let pings = $state<Record<string, { state: 'idle' | 'pinging' | 'ok' | 'fail'; ms?: number }>>(
+		{}
+	);
 	let rowMenuId = $state<number | null>(null);
 	let scheduleRange = $state<ScheduleRange>('week');
 	let progressValue = $state(0);
@@ -98,6 +113,8 @@
 	let saveChain: Promise<void> = Promise.resolve();
 
 	let settingsOpen = $state(false);
+	type SettingsSection = 'appearance' | 'general' | 'vault' | 'sync';
+	let settingsSection = $state<SettingsSection>('appearance');
 	let shortcutsOpen = $state(false);
 	let calendarOpen = $state(false);
 	let calendarView = $state<CalendarView>('month');
@@ -108,12 +125,13 @@
 	let pendingConvert = $state<{ id: number; kind: NoteKind } | null>(null);
 	let detailsId = $state<number | null>(null);
 
+	const activeNotes = $derived(notes.filter((note) => !note.deletedAt));
 	const openNote = $derived(notes.find((note) => note.id === openId) ?? null);
 	const detailsNote = $derived(
 		detailsId === null ? null : (notes.find((note) => note.id === detailsId) ?? null)
 	);
 	const panelOpen = $derived(!!openNote || calendarOpen || missingId !== null);
-	const calendarCount = $derived(calendarNotes(notes).length);
+	const calendarCount = $derived(calendarNotes(activeNotes).length);
 	const pendingNote = $derived(
 		pendingConvert ? (notes.find((note) => note.id === pendingConvert?.id) ?? null) : null
 	);
@@ -122,7 +140,7 @@
 	);
 	const wordCount = $derived(countWords(openNote?.body ?? ''));
 	const readerTags = $derived(openNote?.tags ?? []);
-	const knownTags = $derived(collectTags(notes));
+	const knownTags = $derived(collectTags(activeNotes));
 	const tagHint = $derived(searching ? getTagHint(query, knownTags) : null);
 	let searchGhostLeft = $state(0);
 	let searchMirror: HTMLSpanElement | undefined = $state();
@@ -146,10 +164,27 @@
 		});
 	});
 	const titleScale = $derived(Math.max(0.72, 1 - scrollTop / 160));
+	const onlineDevices = $derived(syncState.devices.filter((device) => device.online));
+	const offlineDevices = $derived(syncState.devices.filter((device) => !device.online));
+
+	async function pingRow(id: string): Promise<void> {
+		if (pings[id]?.state === 'pinging') return;
+
+		pings = { ...pings, [id]: { state: 'pinging' } };
+		const milliseconds = await pingDevice(id);
+		pings = {
+			...pings,
+			[id]: milliseconds === null ? { state: 'fail' } : { state: 'ok', ms: milliseconds }
+		};
+
+		setTimeout(() => {
+			pings = { ...pings, [id]: { state: 'idle' } };
+		}, 4000);
+	}
 	const filteredNotes = $derived.by(() => {
 		const search = query.trim();
 
-		return notes
+		return activeNotes
 			.filter((note) => {
 				if (note.kind === 'task' && !showTasks) return false;
 				if (note.kind === 'note' && !showNotes) return false;
@@ -186,7 +221,7 @@
 		const days = scheduleRange === 'week' ? 7 : scheduleRange === 'three-days' ? 3 : 30;
 		const horizon = scheduleRange === 'today' ? endOfDay : now + days * 86_400_000;
 
-		return notes
+		return activeNotes
 			.filter((note) => {
 				if (note.kind === 'note' || !note.due) return false;
 				if (note.kind === 'task' && note.progress >= 100) return false;
@@ -246,6 +281,23 @@
 		} finally {
 			ready = true;
 			applyRouteFromLocation();
+			initSync({
+				get: () => ({ notes: notes.map((note) => ({ ...note, tags: [...note.tags] })), nextId }),
+				set: applyRemoteVault
+			});
+		}
+	}
+
+	function applyRemoteVault(vault: VaultData) {
+		const openStillExists = openId === null || vault.notes.some((note) => note.id === openId);
+		notes = vault.notes;
+		nextId = vault.nextId;
+
+		if (!openStillExists) {
+			openId = null;
+			readerMenuOpen = false;
+			readerMenuStep = 'main';
+			setRoute(null);
 		}
 	}
 
@@ -277,10 +329,12 @@
 		if (!isReady) return;
 
 		saveNotes(plain, next);
+		publishLocalVault({ notes: plain, nextId: next });
 	});
 
-	function openSettings() {
+	function openSettings(section: SettingsSection = 'appearance') {
 		closeMenus();
+		settingsSection = section;
 		settingsOpen = true;
 	}
 
@@ -631,6 +685,7 @@
 
 		const note: Note = {
 			id: allocateId(),
+			uid: createNoteUid(),
 			kind: 'note',
 			title: '',
 			body: '',
@@ -639,7 +694,9 @@
 			due: null,
 			until: null,
 			color: null,
-			tags: []
+			tags: [],
+			deletedAt: 0,
+			deletedBy: ''
 		};
 
 		notes = [note, ...notes];
@@ -656,6 +713,7 @@
 
 		const task: Note = {
 			id: allocateId(),
+			uid: createNoteUid(),
 			kind: 'task',
 			title: '',
 			body: '',
@@ -664,7 +722,9 @@
 			due: null,
 			until: null,
 			color: null,
-			tags: []
+			tags: [],
+			deletedAt: 0,
+			deletedBy: ''
 		};
 
 		notes = [task, ...notes];
@@ -682,6 +742,7 @@
 		const period = defaultEventPeriod();
 		const event: Note = {
 			id: allocateId(),
+			uid: createNoteUid(),
 			kind: 'event',
 			title: '',
 			body: '',
@@ -690,7 +751,9 @@
 			due: period.start,
 			until: period.end,
 			color: null,
-			tags: []
+			tags: [],
+			deletedAt: 0,
+			deletedBy: ''
 		};
 
 		notes = [event, ...notes];
@@ -808,7 +871,12 @@
 	}
 
 	function deleteById(id: number) {
-		notes = notes.filter((note) => note.id !== id);
+		const at = Date.now();
+		const device = syncState.deviceName || 'this';
+
+		notes = notes.map((note) =>
+			note.id === id ? { ...note, deletedAt: at, deletedBy: device, updated: at } : note
+		);
 		if (openId === id) {
 			openId = null;
 			sidebarHidden = false;
@@ -822,6 +890,12 @@
 		rowMenuId = null;
 		readerMenuOpen = false;
 		readerMenuStep = 'main';
+	}
+
+	function restoreNote(id: number) {
+		notes = notes.map((note) =>
+			note.id === id ? { ...note, deletedAt: 0, deletedBy: '', updated: Date.now() } : note
+		);
 	}
 
 	function patchSelected(
@@ -1139,6 +1213,127 @@
 					</div>
 
 					<div class="header-actions">
+						{#if syncState.enabled}
+							<div class="menu-wrap">
+								<button
+									type="button"
+									class="icon-button"
+									class:is-syncing={syncState.status === 'connecting'}
+									class:is-sync-error={syncState.status === 'error'}
+									class:is-synced={syncState.status === 'live'}
+									aria-label="Sync"
+									use:tooltip={'Sync vault'}
+									aria-haspopup="menu"
+									aria-expanded={openMenu === 'sync'}
+									onclick={() => (openMenu = openMenu === 'sync' ? null : 'sync')}
+								>
+									<RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />
+								</button>
+
+								{#if openMenu === 'sync'}
+									<div
+										class="menu sync-menu"
+										role="menu"
+										transition:fly={{
+											y: prefersReducedMotion.current ? 0 : -4,
+											duration: prefersReducedMotion.current ? 0 : 110
+										}}
+									>
+										{#if syncState.error}
+											<p class="sync-error">{syncState.error}</p>
+										{/if}
+
+										<div class="sync-group">
+											<p class="sync-group-label">
+												<Wifi size={11} strokeWidth={2} aria-hidden="true" />
+												Online — will sync
+											</p>
+
+											{#each onlineDevices as device (device.id)}
+												<div class="sync-device">
+													<span class="sync-dot is-live"></span>
+													<span class="sync-device-name" title={device.name}>
+														{device.name}{device.self ? ' (this device)' : ''}
+													</span>
+													<span class="sync-version" class:is-older={device.version === 'older'}>
+														{device.version === 'latest' ? 'Latest' : 'Older'}
+													</span>
+													{#if !device.self}
+														<button
+															type="button"
+															class="ping-button"
+															aria-label={`Ping ${device.name}`}
+															use:tooltip={`Ping ${device.name}`}
+															onclick={() => void pingRow(device.id)}
+														>
+															{#if pings[device.id]?.state === 'pinging'}
+																<span class="is-spinning">
+																	<RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
+																</span>
+															{:else if pings[device.id]?.state === 'ok'}
+																<span class="ping-result">{pings[device.id]?.ms} ms</span>
+															{:else if pings[device.id]?.state === 'fail'}
+																<span class="ping-result is-fail">No reply</span>
+															{:else}
+																<Activity size={12} strokeWidth={1.9} aria-hidden="true" />
+															{/if}
+														</button>
+													{/if}
+												</div>
+											{/each}
+										</div>
+
+										{#if offlineDevices.length}
+											<div class="sync-group is-offline">
+												<p class="sync-group-label">
+													<WifiOff size={11} strokeWidth={2} aria-hidden="true" />
+													Offline — won't sync
+												</p>
+
+												{#each offlineDevices as device (device.id)}
+													<div class="sync-device">
+														<span class="sync-dot"></span>
+														<span class="sync-device-name" title={device.name}>
+															{device.name}
+														</span>
+														<span class="sync-version" class:is-older={device.version === 'older'}>
+															{device.version === 'latest' ? 'Latest' : 'Older'}
+														</span>
+													</div>
+												{/each}
+											</div>
+										{/if}
+
+										<p class="sync-relay" title={syncState.relay}>
+											{syncState.relay || 'Finding a server…'}
+										</p>
+
+										{#if !syncState.autosync}
+											<button
+												type="button"
+												role="menuitem"
+												disabled={syncState.syncing}
+												onclick={() => void syncNow()}
+											>
+												<span class="menu-item">
+													<span class:is-spinning={syncState.syncing}>
+														<RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />
+													</span>
+													<span>{syncState.syncing ? 'Syncing…' : 'Sync now'}</span>
+												</span>
+											</button>
+										{/if}
+										<button type="button" role="menuitem" onclick={() => openSettings('sync')}>
+											<span class="menu-item">
+												<Settings size={14} strokeWidth={1.75} aria-hidden="true" />
+												<span>Sync settings</span>
+											</span>
+										</button>
+									</div>
+								{/if}
+							</div>
+						{/if}
+
 						<div class="menu-wrap">
 							<button
 								type="button"
@@ -1232,7 +1427,7 @@
 											<Keycap value="/" />
 										</span>
 									</button>
-									<button type="button" role="menuitem" onclick={openSettings}>
+									<button type="button" role="menuitem" onclick={() => openSettings()}>
 										<span class="menu-item">
 											<Settings size={14} strokeWidth={1.75} aria-hidden="true" />
 											<span>Settings</span>
@@ -1467,7 +1662,7 @@
 					<div class="list-empty">
 						<p>Opening vault…</p>
 					</div>
-				{:else if notes.length === 0}
+				{:else if activeNotes.length === 0}
 					<div class="list-empty">
 						<p>Nothing here yet.</p>
 						<button type="button" class="text-button" onclick={addNote}>Start one</button>
@@ -1741,7 +1936,7 @@
 					</header>
 
 					<CalendarPanel
-						{notes}
+						notes={activeNotes}
 						view={calendarView}
 						anchor={calendarAnchor}
 						weekStart={preferences.weekStart}
@@ -1753,6 +1948,48 @@
 						}}
 						onOpenNote={openNoteById}
 					/>
+				</div>
+			{:else if openNote && openNote.deletedAt}
+				<div
+					class="reader-inner"
+					transition:fly={{
+						x: prefersReducedMotion.current ? 0 : 10,
+						duration: prefersReducedMotion.current ? 0 : 170
+					}}
+				>
+					<header class="reader-bar">
+						<div class="window-controls">
+							<button
+								type="button"
+								class="close-button"
+								aria-label="Close"
+								use:tooltip={'Back to the list'}
+								onclick={closeNote}
+							>
+								<span class="close-icon">
+									<X size={14} strokeWidth={2.25} aria-hidden="true" />
+								</span>
+								<span class="back-icon">
+									<ArrowLeft size={14} strokeWidth={2.25} aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+
+						<span class="reader-when">Deleted</span>
+					</header>
+
+					<div class="reader-scroll">
+						<div class="deleted-panel">
+							<span class="deleted-icon">
+								<Trash2 size={22} strokeWidth={1.5} aria-hidden="true" />
+							</span>
+							<h2>Item deleted on {openNote.deletedBy || 'another'} device.</h2>
+							<p>The item is still here, so you can bring it back.</p>
+							<button type="button" class="text-button" onclick={() => restoreNote(openNote.id)}>
+								Restore
+							</button>
+						</div>
+					</div>
 				</div>
 			{:else if openNote}
 				<div
@@ -2185,10 +2422,10 @@
 					<div class="reader-scroll">
 						<div class="not-found">
 							<span class="not-found-code">404</span>
-							<h2>This item is not here.</h2>
+							<h2>Not found</h2>
 							<p>
-								Nothing in this vault has ID {missingId}. It may have been deleted, or the link may
-								be wrong.
+								Nothing in this vault has ID {missingId}. It was deleted on a device that never
+								synced it here, so it can't be restored.
 							</p>
 							<button type="button" class="text-button" onclick={closeNote}>
 								Back to the list
@@ -2203,6 +2440,7 @@
 
 <SettingsDialog
 	open={settingsOpen}
+	initialSection={settingsSection}
 	onClose={() => (settingsOpen = false)}
 	onExport={exportVaultSettings}
 	onImport={importVaultSettings}
@@ -2558,6 +2796,136 @@
 		min-width: 170px;
 	}
 
+	.sync-menu {
+		min-width: 258px;
+		padding-bottom: 5px;
+		max-height: min(70vh, 480px);
+		overflow-y: auto;
+	}
+
+	.sync-group {
+		padding: 2px 0 6px;
+	}
+
+	.sync-group + .sync-group {
+		border-top: 1px solid var(--line);
+	}
+
+	.sync-group-label {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		margin: 0;
+		padding: 4px 10px 5px;
+		color: var(--text-faint);
+		font-size: 10px;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+	}
+
+	.sync-group.is-offline {
+		opacity: 0.72;
+	}
+
+	.sync-device {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		padding: 4px 10px;
+		color: var(--text-soft);
+		font-size: 12px;
+	}
+
+	.sync-device-name {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.sync-version {
+		flex: none;
+		padding: 1px 6px;
+		border-radius: 999px;
+		background: rgba(124, 195, 148, 0.14);
+		color: #7cc394;
+		font-size: 9.5px;
+		font-weight: 600;
+	}
+
+	.sync-version.is-older {
+		background: rgba(230, 176, 113, 0.13);
+		color: #e6b071;
+	}
+
+	.ping-button {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		min-width: 30px;
+		height: 20px;
+		padding: 0 4px;
+		border: 1px solid var(--line);
+		border-radius: 5px;
+		background: transparent;
+		color: var(--text-faint);
+		font-size: 9.5px;
+		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
+	}
+
+	.ping-button:hover {
+		background: var(--overlay-2);
+		color: var(--text);
+	}
+
+	.ping-result {
+		color: #7cc394;
+		font-family: var(--editor-font);
+		font-size: 9.5px;
+		white-space: nowrap;
+	}
+
+	.ping-result.is-fail {
+		color: #ff8f87;
+	}
+
+	.sync-dot {
+		flex: none;
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--text-faint);
+	}
+
+	.sync-dot.is-live {
+		background: #7cc394;
+		box-shadow: 0 0 0 3px rgba(124, 195, 148, 0.12);
+	}
+
+	.sync-relay {
+		margin: 0 10px 8px;
+		overflow: hidden;
+		color: var(--text-faint);
+		font-family: var(--editor-font);
+		font-size: 10px;
+		line-height: 1.4;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.sync-error {
+		margin: 0 10px 8px;
+		color: #ff8f87;
+		font-size: 10.5px;
+		line-height: 1.45;
+	}
+
 	.menu-heading {
 		padding: 4px 10px 6px;
 		color: var(--text-faint);
@@ -2702,6 +3070,29 @@
 	.icon-button.is-filtered {
 		background: var(--overlay-2);
 		color: var(--text);
+	}
+
+	.icon-button.is-synced {
+		color: #7cc394;
+	}
+
+	.icon-button.is-sync-error {
+		color: #ff8f87;
+	}
+
+	.icon-button.is-syncing :global(svg) {
+		animation: spin 900ms linear infinite;
+	}
+
+	.is-spinning {
+		display: inline-flex;
+		animation: spin 900ms linear infinite;
+	}
+
+	@keyframes spin {
+		to {
+			transform: rotate(360deg);
+		}
 	}
 
 	.frame-card {
@@ -3390,6 +3781,42 @@
 	}
 
 	.not-found .text-button {
+		margin-top: 6px;
+	}
+
+	.deleted-panel {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 8px;
+		max-width: 420px;
+		margin-top: clamp(40px, 12vh, 120px);
+	}
+
+	.deleted-icon {
+		display: grid;
+		place-items: center;
+		width: 40px;
+		height: 40px;
+		border: 1px solid var(--line);
+		border-radius: 10px;
+		color: #ff8f87;
+	}
+
+	.deleted-panel h2 {
+		color: var(--text);
+		font-size: 22px;
+		font-weight: 600;
+		letter-spacing: -0.02em;
+	}
+
+	.deleted-panel p {
+		color: var(--text-muted);
+		font-size: 13px;
+		line-height: 1.6;
+	}
+
+	.deleted-panel .text-button {
 		margin-top: 6px;
 	}
 

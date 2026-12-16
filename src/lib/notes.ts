@@ -1,13 +1,21 @@
 import { stripMarkdown } from './markdown';
+import { randomId } from './sync/code';
 import { normalizeTag } from './tags';
 import type { Note } from './types';
 
 const seedTime = Date.now();
+/** Every device seeds the same welcome note, so it needs one shared sync id. */
+const SEED_UID = 'seed-welcome-v1';
+
+export function createNoteUid(): string {
+	return randomId(20);
+}
 
 export function seedNotes(): Note[] {
 	return [
 		{
 			id: 0,
+			uid: SEED_UID,
 			kind: 'note',
 			title: 'Welcome to KiloKeep',
 			body:
@@ -19,7 +27,9 @@ export function seedNotes(): Note[] {
 			due: null,
 			until: null,
 			color: null,
-			tags: ['welcome']
+			tags: ['welcome'],
+			deletedAt: 0,
+			deletedBy: ''
 		}
 	];
 }
@@ -28,6 +38,12 @@ function readId(value: unknown): number | null {
 	if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
 	if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value);
 	return null;
+}
+
+function readUid(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const uid = value.trim().replace(/[^A-Za-z0-9_-]/g, '');
+	return uid.length >= 8 && uid.length <= 80 ? uid : null;
 }
 
 export function isNote(value: unknown): value is Note {
@@ -70,6 +86,10 @@ export function normalizeNote(value: unknown): Note | null {
 
 	return {
 		id,
+		uid:
+			readUid(note.uid) === SEED_UID || note.title === 'Welcome to KiloKeep'
+				? SEED_UID
+				: (readUid(note.uid) ?? createNoteUid()),
 		kind: note.kind === 'task' ? 'task' : note.kind === 'event' ? 'event' : 'note',
 		title: note.title,
 		body: note.body,
@@ -78,7 +98,12 @@ export function normalizeNote(value: unknown): Note | null {
 		due: typeof note.due === 'string' && note.due ? note.due : null,
 		until: typeof note.until === 'string' && note.until ? note.until : null,
 		color: typeof note.color === 'string' && note.color ? note.color : null,
-		tags
+		tags,
+		deletedAt:
+			typeof note.deletedAt === 'number' && Number.isFinite(note.deletedAt)
+				? Math.max(0, note.deletedAt)
+				: 0,
+		deletedBy: typeof note.deletedBy === 'string' ? note.deletedBy.slice(0, 80) : ''
 	};
 }
 
@@ -88,6 +113,7 @@ export function normalizeNote(value: unknown): Note | null {
  */
 export function normalizeNotes(values: unknown[]): Note[] {
 	const used = new Set<number>();
+	const usedUids = new Set<string>();
 	const notes: Note[] = [];
 	let fallback = 0;
 
@@ -105,7 +131,12 @@ export function normalizeNotes(values: unknown[]): Note[] {
 			fallback += 1;
 		}
 
+		while (usedUids.has(note.uid)) {
+			note = { ...note, uid: createNoteUid() };
+		}
+
 		used.add(note.id);
+		usedUids.add(note.uid);
 		notes.push(note);
 	}
 
